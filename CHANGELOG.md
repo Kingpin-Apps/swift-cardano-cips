@@ -1,3 +1,9 @@
+## 0.6.0 (2026-12-30)
+
+### Fix
+
+- define the image and doNotList fields of drep metadata and refuse content outside the hash
+
 ## 0.5.2 (2026-11-08)
 
 ## 0.5.1 (2026-11-08)
