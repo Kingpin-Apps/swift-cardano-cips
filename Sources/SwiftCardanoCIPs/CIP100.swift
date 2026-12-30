@@ -64,6 +64,26 @@ public enum CIP100Error: Error, Equatable {
 ///
 /// Verification re-canonicalizes the same way and checks each author's
 /// witness signature, in document order, against that one hash.
+///
+/// ### What the hash covers
+///
+/// Every function takes a `strict` argument, `true` by default. In strict
+/// mode, content of `body` that would not reach the hash is an error. Two
+/// documents with the same `@context` and different content then have
+/// different hashes, with these exceptions:
+///
+/// - Differences that mean nothing in JSON-LD: the order of an array that is
+///   not a list and values repeated in it, a mapped key whose value is null,
+///   `[]` or an array of nulls, and the spelling of a blank node label.
+/// - The `@type` of a reference or image when the `@context` does not define
+///   it, as in CIP-100's own example. CIP-100's published hash leaves it out.
+///   Only the types that the CIPs name are accepted there:
+///   `GovernanceMetadata`, `Other`, `Link`, `Identity` and `RelevantArticles`
+///   in `references`, and `ImageObject` in `image`. Do not rely on a
+///   signature to tell those apart.
+///
+/// The hash covers what a key means in the `@context`, not how it is spelled.
+/// Show a document by those meanings, not by its key names.
 public enum CIP100 {
 
     /// The single witness algorithm CIP-100 defines.
@@ -136,10 +156,10 @@ public enum CIP100 {
         strict: Bool = true
     ) async throws -> Data {
         // 1. Parse the document.
-        var rootObject = try parseAsObject(document)
+        let root = try parseAsObject(document)
 
         // 2. Compute the signing payload.
-        let hash = try await canonicalBodyHash(of: rootObject, strict: strict)
+        let hash = try await canonicalBodyHash(of: root, strict: strict)
 
         // 3. Sign with Ed25519.
         let signature: Data
@@ -168,7 +188,7 @@ public enum CIP100 {
         }
 
         // 5. Build the new author entry.
-        let witnessObject: [String: Any] = [
+        let witnessObject: [String: String] = [
             "witnessAlgorithm": witnessAlgorithmEd25519,
             "publicKey": hexString(vk),
             "signature": hexString(signature),
@@ -179,6 +199,7 @@ public enum CIP100 {
         }
 
         // 6. Append to the authors array.
+        var rootObject = root.mapValues { $0.foundationValue }
         var authors = (rootObject["authors"] as? [Any]) ?? []
         authors.append(authorEntry)
         rootObject["authors"] = authors
@@ -206,14 +227,14 @@ public enum CIP100 {
         _ document: Data,
         strict: Bool = true
     ) async throws -> VerificationResult {
-        let rootObject = try parseAsObject(document)
+        let root = try parseAsObject(document)
 
-        let hash = try await canonicalBodyHash(of: rootObject, strict: strict)
+        let hash = try await canonicalBodyHash(of: root, strict: strict)
 
         let authors: [Any]
-        switch rootObject["authors"] {
+        switch root["authors"] {
         case nil: authors = []
-        case let list as [Any]: authors = list
+        case .array(let list): authors = list.map(\.foundationValue)
         default: throw CIP100Error.invalidJSON("authors is not an array")
         }
         var results: [VerificationResult.AuthorResult] = []
@@ -289,8 +310,7 @@ public enum CIP100 {
     /// Exposed so callers can pre-compute the hash (e.g. for an external
     /// HSM-backed signer) without going through ``signMetadata(document:signingKey:authorName:)``.
     public static func canonicalBodyHash(of document: Data, strict: Bool = true) async throws -> Data {
-        let rootObject = try parseAsObject(document)
-        return try await canonicalBodyHash(of: rootObject, strict: strict)
+        try await canonicalBodyHash(of: parseAsObject(document), strict: strict)
     }
 
     /// RDF canonicalization work factor for documents from other parties.
@@ -302,34 +322,82 @@ public enum CIP100 {
     /// levels deep; the limit keeps conversion within a small thread stack.
     static let maxNestingDepth = 64
 
-    private static func canonicalBodyHash(of rootObject: [String: Any], strict: Bool) async throws -> Data {
+    /// The `@type` values that the CIPs define for each property. Published
+    /// contexts leave many of them undefined, CIP-100's own example included,
+    /// and the canonical form then has no trace of them.
+    private static let knownRelativeTypes: [String: Set<String>] = [
+        "references": [
+            "GovernanceMetadata", "Other",  // CIP-100, CIP-108
+            "Link", "Identity",  // CIP-119
+            "RelevantArticles",  // CIP-136
+        ],
+        "image": ["ImageObject"],  // CIP-119
+    ]
+
+    /// Throws if `expanded` has a `@type` that the context does not define,
+    /// unless it is one that the CIPs name at that place.
+    private static func checkRelativeTypes(in expanded: JSONLD.JSON) throws {
+        var stack: [(value: JSONLD.JSON, property: String)] = [(expanded, "")]
+        while let (value, property) = stack.popLast() {
+            switch value {
+            case .array(let items):
+                stack += items.map { ($0, property) }
+            case .object(let object):
+                for (key, item) in object where key != "@type" {
+                    stack.append((item, key))
+                }
+                guard case .array(let types)? = object["@type"] else { continue }
+                for case .string(let type) in types where !type.contains(":") {
+                    let name = property.split(whereSeparator: { $0 == "#" || $0 == "/" }).last.map(String.init) ?? ""
+                    guard types.count == 1, knownRelativeTypes[name]?.contains(type) == true else {
+                        throw CIP100Error.canonicalizationFailed(
+                            "the @context does not define the @type '\(truncatedForError(type))', and no CIP names it here"
+                        )
+                    }
+                }
+            default: break
+            }
+        }
+    }
+
+    private static func canonicalBodyHash(of root: [String: JSONLD.JSON], strict: Bool) async throws -> Data {
         // Witnesses sign the `body` only (CIP-100 "Hashing and Signatures";
         // test-vector.md step 1: "remove any top-level fields that are not
         // `@context` or `body`"). Other top-level fields such as
         // `hashAlgorithm` must not reach the canonical form.
-        guard let body = rootObject["body"] else {
+        guard let body = root["body"] else {
             throw CIP100Error.missingField("body")
         }
-        var stripped: [String: Any] = ["body": body]
-        if let context = rootObject["@context"] {
+        var stripped = ["body": body]
+        if let context = root["@context"] {
             stripped["@context"] = context
         }
 
-        // Bridge into the JSONLD.JSON type and canonicalize.
-        let jsonValue = try JSONLD.JSON.fromFoundation(stripped)
         var options = JSONLD.Options()
         // Strict mode refuses keys that JSON-LD expansion would drop, so
         // every key a reader sees in `body` is covered by the hash.
         // cardano-signer.js hashes with jsonld.js `safe: false`; pass
         // `strict: false` only to accept such documents as it does.
         options.safeMode = strict
+        // The CIPs' own examples need this. `checkRelativeTypes` limits it.
+        options.allowRelativeTypes = true
         options.canonicalizationWorkFactor = canonicalizationWorkFactor
         options.maxNestingDepth = maxNestingDepth
         let canonical: String
         do {
-            canonical = try await JSONLD.canonize(jsonValue, options: options)
+            if strict {
+                try checkRelativeTypes(in: await JSONLD.expand(.object(stripped), options: options))
+            }
+            canonical = try await JSONLD.canonize(.object(stripped), options: options)
+        } catch let error as CIP100Error {
+            throw error
         } catch {
-            throw CIP100Error.canonicalizationFailed(String(describing: error))
+            // The message can quote the document.
+            throw CIP100Error.canonicalizationFailed(truncatedForError(String(describing: error), maxLength: 400))
+        }
+        // A null or empty body means the same as none at all.
+        if strict, canonical.isEmpty {
+            throw CIP100Error.canonicalizationFailed("the body has no content")
         }
 
         // The canonical N-Quads serialization terminates each line with
@@ -349,41 +417,24 @@ public enum CIP100 {
 
     // MARK: - JSON helpers
 
-    private static func parseAsObject(_ data: Data) throws -> [String: Any] {
-        // Apple's JSONSerialization recurses per nesting level and overflows a
-        // 512 KiB cooperative-thread stack at about 500 levels, so the depth
-        // is checked on the raw bytes before it runs.
-        try checkRawNestingDepth(data)
-        let parsed: Any
+    /// Parses without losing anything: equal keys, and numbers that cannot be
+    /// held exactly, throw. A general-purpose parser would pick one key or
+    /// round, and readers of the same bytes could see different documents.
+    private static func parseAsObject(_ data: Data) throws -> [String: JSONLD.JSON] {
+        let parsed: JSONLD.JSON
         do {
-            parsed = try JSONSerialization.jsonObject(with: data, options: [])
+            parsed = try JSONLD.JSON(parsing: data, maxNestingDepth: maxNestingDepth)
         } catch {
-            throw CIP100Error.invalidJSON(String(describing: error))
+            throw CIP100Error.invalidJSON(truncatedForError(String(describing: error), maxLength: 400))
         }
-        try checkNestingDepth(parsed)
-        guard let dict = parsed as? [String: Any] else {
+        guard case .object(let object) = parsed else {
             throw CIP100Error.notAnObject
         }
-        return dict
-    }
-
-    /// Iterative depth check on parsed Foundation JSON, run before any
-    /// recursive conversion touches it.
-    private static func checkNestingDepth(_ root: Any) throws {
-        var stack: [(Any, Int)] = [(root, 1)]
-        while let (value, depth) = stack.popLast() {
-            if let array = value as? [Any] {
-                guard depth <= maxNestingDepth else { throw nestingError }
-                for item in array { stack.append((item, depth + 1)) }
-            } else if let object = value as? [String: Any] {
-                guard depth <= maxNestingDepth else { throw nestingError }
-                for item in object.values { stack.append((item, depth + 1)) }
-            }
-        }
+        return object
     }
 
     /// Counts `[`/`{` nesting in raw JSON bytes, skipping string contents.
-    /// Malformed input is left for JSONSerialization to reject.
+    /// Malformed input is left for the JSON parser to reject.
     ///
     /// The count only means something for UTF-8, so other encodings are
     /// refused first: JSONSerialization also reads UTF-16 and UTF-32, whose
@@ -456,84 +507,20 @@ public enum CIP100 {
     }
 }
 
-// MARK: - JSON ↔ Foundation bridge
+// MARK: - JSON to Foundation
 
 private extension JSONLD.JSON {
-    /// Convert a Foundation-typed JSON value (`[String: Any]`, `[Any]`,
-    /// `NSNumber`, etc., as produced by `JSONSerialization`) into the
-    /// `JSONLD.JSON` enum.
-    ///
-    /// NSNumber's `Bool` distinction needs care: `NSNumber` wraps both
-    /// `Bool` and integer/float numerics, and on Foundation both forms
-    /// satisfy `is NSNumber`. We disambiguate by checking `CFGetTypeID`
-    /// against `CFBooleanGetTypeID()`.
-    static func fromFoundation(_ value: Any) throws -> JSONLD.JSON {
-        if value is NSNull {
-            return .null
+    /// The value as `JSONSerialization` takes it.
+    var foundationValue: Any {
+        switch self {
+        case .null: return NSNull()
+        case .bool(let value): return value
+        case .int(let value): return value
+        case .double(let value): return value
+        case .string(let value): return value
+        case .array(let items): return items.map(\.foundationValue)
+        case .object(let object): return object.mapValues(\.foundationValue)
         }
-        if let s = value as? String {
-            return .string(s)
-        }
-        if let arr = value as? [Any] {
-            return .array(try arr.map { try JSONLD.JSON.fromFoundation($0) })
-        }
-        if let dict = value as? [String: Any] {
-            // Keys that differ only in Unicode normalization compare equal
-            // as Swift Strings. Reject such a document instead of letting
-            // a dictionary initializer trap on the duplicate.
-            var object: [String: JSONLD.JSON] = [:]
-            for (key, item) in dict {
-                guard object[key] == nil else {
-                    throw CIP100Error.invalidJSON("duplicate or canonically equivalent key '\(CIP100.truncatedForError(key))'")
-                }
-                object[key] = try JSONLD.JSON.fromFoundation(item)
-            }
-            return .object(object)
-        }
-        if let num = value as? NSNumber {
-            #if canImport(Darwin)
-            if CFGetTypeID(num) == CFBooleanGetTypeID() {
-                return .bool(num.boolValue)
-            }
-            // Distinguish ints from floats by checking objCType:
-            // 'q' / 'i' / 'l' / 's' / 'c' / 'B' etc. for integers,
-            // 'd' / 'f' for floats. CFNumberGetType is the canonical
-            // discriminator.
-            let cfType = CFNumberGetType(num)
-            switch cfType {
-            case .float32Type, .float64Type, .cgFloatType, .floatType, .doubleType:
-                return .double(num.doubleValue)
-            default:
-                return try exactInteger(num)
-            }
-            #else
-            // swift-corelibs-foundation (Linux/Windows) doesn't expose the
-            // CFNumber bridging APIs, but NSNumber.objCType returns the same
-            // Objective-C type encodings. JSONSerialization wraps booleans
-            // with 'c' (or 'B'), floats with 'f'/'d', and everything else is
-            // an integer.
-            switch num.objCType.pointee {
-            case 0x63 /* 'c' */, 0x42 /* 'B' */:
-                return .bool(num.boolValue)
-            case 0x66 /* 'f' */, 0x64 /* 'd' */:
-                return .double(num.doubleValue)
-            default:
-                return try exactInteger(num)
-            }
-            #endif
-        }
-        throw CIP100Error.invalidJSON("unsupported JSON value of type \(type(of: value))")
-    }
-
-    /// An integer that Int64 holds exactly. A larger one (for example
-    /// 2^64 - 1, which `int64Value` would wrap to -1) is rejected, so two
-    /// different documents can never share a canonical form.
-    private static func exactInteger(_ num: NSNumber) throws -> JSONLD.JSON {
-        let value = num.int64Value
-        guard String(value) == num.stringValue else {
-            throw CIP100Error.invalidJSON("integer out of the Int64 range: \(CIP100.truncatedForError(num.stringValue))")
-        }
-        return .int(value)
     }
 }
 

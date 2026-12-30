@@ -63,9 +63,17 @@ func normalizeJSON(_ jsonString: String) -> String? {
         
         let hash = try drepMetadataFromJSON.hash()
 
-        #expect(json == expectedJSON)
+        // The document is CIP-119's example plus the definitions that its @context
+        // lacks, so that a signature covers the image.
+        let added = """
+        ,
+                                        "contentUrl": "https://schema.org/contentUrl",
+                                        "sha256": "https://schema.org/sha256"
+        """
+        #expect(json.contains(added))
+        #expect(json.replacingOccurrences(of: added, with: "") == expectedJSON)
         #expect(validDRepMetadata == expectedDRepMetadata)
-        #expect(hash == expectedDRepMetadataHash)
+        #expect(hash != expectedDRepMetadataHash)
     }
 
     @Test("Test JSON Decoding of DRepMetadata")

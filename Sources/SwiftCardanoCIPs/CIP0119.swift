@@ -165,9 +165,24 @@ public struct DRepMetadata: JSONSerializable {
 
     /// The CIP-119 JSON-LD document: the CIP-119 `@context`, `hashAlgorithm` and the
     /// `body`. Strings are JSON-escaped; unset optional fields are left out, and
-    /// `doNotList` is written only when `true`. A fully filled-in value keeps the
-    /// layout of CIP-119's `examples/drep.jsonld`, so ``hash()`` matches that file.
+    /// `doNotList` is written only when `true`.
+    ///
+    /// CIP-119's `@context` does not define `contentUrl`, `sha256` and `doNotList`, so
+    /// a signature over the canonical body would not cover them. This adds their
+    /// definitions when ``image`` is set or ``doNotList`` is `true`. Such a document
+    /// has other bytes, and so another anchor hash, than one with CIP-119's own
+    /// `@context`, its `examples/drep.jsonld` included. All others keep CIP-119's
+    /// `@context` unchanged. To check a published document, hash its original bytes.
     public func toJSON() throws -> String? {
+        let imageTerms = image == nil ? "" : """
+        ,
+                                        "contentUrl": "https://schema.org/contentUrl",
+                                        "sha256": "https://schema.org/sha256"
+        """
+        let doNotListTerm = !doNotList ? "" : """
+        ,
+                                "doNotList": "CIP119:doNotList"
+        """
         let jsonString = """
         {
             "@context": {
@@ -192,12 +207,12 @@ public struct DRepMetadata: JSONSerializable {
                         "image": {
                             "@id": "CIP119:image",
                             "@context": {
-                                "ImageObject": "https://schema.org/ImageObject"
+                                "ImageObject": "https://schema.org/ImageObject"\(imageTerms)
                             }
                         },
                         "objectives": "CIP119:objectives",
                         "motivations": "CIP119:motivations",
-                        "qualifications": "CIP119:qualifications"
+                        "qualifications": "CIP119:qualifications"\(doNotListTerm)
                     }
                 }
             },

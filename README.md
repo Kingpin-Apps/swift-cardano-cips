@@ -361,6 +361,16 @@ Notes:
   witness verifies.
 - `verifyMetadata` checks every author in document order; read
   `result.authorResults[i].valid` for each one.
+- By default (`strict: true`), content of the `body` that the hash would
+  leave out is an error: keys the `@context` does not define, `@language` or
+  `@index` on an object, and so on. Pass `strict: false` only to check
+  documents signed by tools that ignore such content.
+- A `@type` that the `@context` does not define is not in the hash, not even
+  in CIP-100's own example. Strict mode accepts it only where a CIP names it:
+  `GovernanceMetadata`, `Other`, `Link`, `Identity` and `RelevantArticles` in
+  `references`, `ImageObject` in `image`.
+- Text with duplicate keys, or numbers that cannot be held exactly, throws
+  `CIP100Error.invalidJSON`.
 - `canonicalBodyHash` is the hash the witnesses sign. It is not the
   on-chain anchor hash, which covers the raw bytes of the published
   document.
@@ -407,8 +417,14 @@ an unset `paymentAddress`, `image`, `objectives`, `motivations`,
 `qualifications`, `references` or image `sha256` is left out, and an empty
 `references` array is written as `[]`. `doNotList: true` is written as the
 boolean `"doNotList": true`; `false` is left out, since CIP-119 reads a
-missing `doNotList` as `false`. A fully filled-in document keeps the layout
-of CIP-119's `examples/drep.jsonld` byte for byte, so its hash matches.
+missing `doNotList` as `false`.
+
+CIP-119's `@context` does not define `contentUrl`, `sha256` and `doNotList`,
+so a signature would not cover them. `toJSON()` adds their definitions when
+there is an image or `doNotList` is `true`. Such a document has another hash
+than the same metadata written with CIP-119's own `@context`, such as
+`examples/drep.jsonld`. To check a document that is already published, hash
+its original bytes instead of a regenerated one.
 
 ## CIP-129 — governance credential bech32
 

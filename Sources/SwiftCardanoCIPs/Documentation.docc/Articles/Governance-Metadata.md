@@ -31,16 +31,21 @@ with no `body` throws ``CIP100Error/missingField(_:)``.
 document once, and checks every author witness, in document order,
 against that hash.
 
+### Strict mode
+
+By default, content of the `body` that would not reach the hash is an error,
+so a signature covers everything a reader sees. That includes keys that the
+`@context` does not define and keywords such as `@language` or `@index` on an
+object. ``CIP100`` lists the few exceptions. Pass `strict: false` only to
+check documents signed by tools that ignore such content.
+
 ## DRep metadata example
 
 ```swift
 let dRep = DRepMetadata(
     paymentAddress: nil,
     givenName: "Alice",
-    image: ImageObject(
-        contentUrl: "https://example.com/avatar.png",
-        sha256: "…"
-    ),
+    image: nil,
     objectives: "Govern with the long-term interests of stakers in mind.",
     motivations: "I've worked in protocol governance for five years.",
     qualifications: nil,
@@ -118,8 +123,16 @@ API that writes them into a document for you.
   `false` is left out, since CIP-119 reads a missing `doNotList` as
   `false`. When decoding, the boolean and the schema's `"true"` / `"false"`
   strings are both accepted.
-- A fully filled-in ``DRepMetadata`` gives the same bytes as CIP-119's
-  `examples/drep.jsonld`, so ``DRepMetadata/hash()`` matches that file.
+- CIP-119's `@context` does not define `contentUrl`, `sha256` or
+  `doNotList`, so a signature would not cover them.
+  ``DRepMetadata/toJSON()`` adds their definitions when there is an image
+  or `doNotList` is `true`, so such a document can be signed. Strict mode
+  still refuses a document from elsewhere that uses these fields without
+  defining them; with `strict: false` it is signed without them.
+- Because of these definitions, a document with an image or `doNotList`
+  has another ``DRepMetadata/hash()`` than the same metadata written with
+  CIP-119's own `@context`, such as `examples/drep.jsonld`. To check a
+  document that is already published, hash its original bytes.
 - ``DRepMetadata/hash()`` is the Blake2b-256 of the `toJSON()` string
   bytes. It is not a canonical (JSON-LD) hash.
 
